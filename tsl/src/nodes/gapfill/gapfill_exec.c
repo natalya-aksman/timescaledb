@@ -1469,6 +1469,12 @@ gapfill_state_initialize_columns(GapFillState *state, List *exec_tlist)
 			/* otherwise this is a normal group column */
 			state->columns[i] =
 				gapfill_column_state_create(GROUP_COLUMN, TupleDescAttr(tupledesc, i)->atttypid);
+			/*
+			 * Use the group column's actual collation for the equality check
+			 * that detects group boundaries, not the type's default collation.
+			 */
+			((GapFillGroupColumnState *) state->columns[i])->collation =
+				exprCollation((Node *) expr);
 			state->multigroup = true;
 			state->groups_initialized = false;
 			continue;
