@@ -466,3 +466,65 @@ CALL attach_chunk('ht','chunk_t', '{"time":[2500,1500]}');
 
 drop table ht cascade;
 drop table chunk_t cascade;
+
+-- "attach_chunk" with a table whose columns match the hypertable by name and type
+-- but are in a different physical order.
+-- Every index and constraint must be built on the column matched by name, not by physical position.
+CREATE TABLE reorder_ht (ts timestamptz NOT NULL, a int NOT NULL, b int, c int);
+SELECT table_name FROM create_hypertable('reorder_ht', 'ts', chunk_time_interval => interval '1 day', create_default_indexes => false);
+ALTER TABLE reorder_ht ADD CONSTRAINT reorder_ht_pk PRIMARY KEY (ts, a);
+
+CREATE UNIQUE INDEX reorder_ht_ts_b ON reorder_ht (ts, b);
+CREATE INDEX reorder_ht_c ON reorder_ht (c);
+
+-- Staging table: identical columns by name/type, reversed physical order
+CREATE TABLE reorder_stage (c int, b int, a int NOT NULL, ts timestamptz NOT NULL);
+INSERT INTO reorder_stage VALUES (100, 200, 1, '2026-01-02 00:00+00');
+
+CALL attach_chunk('reorder_ht', 'reorder_stage', '{"ts": ["2026-01-02 00:00+00", "2026-01-03 00:00+00"]}');
+
+-- The chunk's indexes/constraints must reference the same columns (by name) as
+-- on the hypertable. Before the fix these pointed at the wrong physical column.
+SELECT indexrelid::regclass AS index, pg_get_indexdef(indexrelid) AS indexdef
+FROM pg_index WHERE indrelid = 'reorder_stage'::regclass ORDER BY 1;
+
+SELECT conname, pg_get_constraintdef(oid) AS condef
+FROM pg_constraint WHERE conrelid = 'reorder_stage'::regclass ORDER BY 1;
+
+-- The constraints must actually enforce the correct physical columns.
+\set ON_ERROR_STOP 0
+-- duplicate (ts, a) -> rejected by the primary key
+INSERT INTO reorder_ht VALUES ('2026-01-02 00:00+00', 1, 999, 999);
+-- duplicate (ts, b) -> rejected by the unique index
+INSERT INTO reorder_ht VALUES ('2026-01-02 00:00+00', 2, 200, 999);
+\set ON_ERROR_STOP 1
+-- distinct row is accepted
+INSERT INTO reorder_ht VALUES ('2026-01-02 00:00+00', 2, 300, 400);
+
+drop table reorder_ht cascade;
+
+-- "attach_chunk" must not accept an INVALID index as the chunk's copy of a hypertable index.
+CREATE TABLE inv_ht (ts timestamptz NOT NULL, a int NOT NULL, b int);
+SELECT table_name FROM create_hypertable('inv_ht', 'ts', chunk_time_interval => interval '1 day', create_default_indexes => false);
+CREATE UNIQUE INDEX inv_ht_uq ON inv_ht (ts, a);
+
+CREATE TABLE inv_stage (ts timestamptz NOT NULL, a int NOT NULL, b int);
+INSERT INTO inv_stage VALUES ('2026-01-02 00:00+00', 1, 1), ('2026-01-02 00:00+00', 1, 2);
+
+-- The CONCURRENTLY build fails on the duplicate rows and leaves an INVALID index
+\set ON_ERROR_STOP 0
+CREATE UNIQUE INDEX CONCURRENTLY inv_stage_uq ON inv_stage (ts, a);
+\set ON_ERROR_STOP 1
+
+-- the index exists but is not valid
+SELECT indexrelid::regclass AS index, indisvalid
+FROM pg_index WHERE indrelid = 'inv_stage'::regclass ORDER BY 1;
+
+-- Attaching must not silently adopt the INVALID index; it has to build a valid
+-- unique index, which fails because of the duplicate rows.
+\set ON_ERROR_STOP 0
+CALL attach_chunk('inv_ht', 'inv_stage', '{"ts": ["2026-01-02 00:00+00", "2026-01-03 00:00+00"]}');
+\set ON_ERROR_STOP 1
+
+drop table inv_ht cascade;
+drop table inv_stage cascade;

@@ -66,5 +66,41 @@ chunk_index_columns_changed(int hypertable_natts, TupleDesc chunkdesc)
 static inline bool
 chunk_index_need_attnos_adjustment(TupleDesc htdesc, TupleDesc chunkdesc)
 {
-	return chunk_index_columns_changed(htdesc->natts, chunkdesc);
+	/*
+	 * A differing number of attributes means the physical layouts diverge
+	 * (e.g. dropped columns that leave junk attributes on the hypertable).
+	 */
+	if (chunk_index_columns_changed(htdesc->natts, chunkdesc))
+	{
+		return true;
+	}
+
+	/*
+	 * Even with the same number of attributes the physical column order can
+	 * differ. This happens when a pre-existing table is attached as a chunk
+	 * (attach_chunk) whose columns match the hypertable by name and type but
+	 * are laid out in a different order.
+	 */
+	for (int i = 0; i < htdesc->natts; i++)
+	{
+		Form_pg_attribute htattr = TupleDescAttr(htdesc, i);
+		Form_pg_attribute chunkattr = TupleDescAttr(chunkdesc, i);
+
+		if (htattr->attisdropped || chunkattr->attisdropped)
+		{
+			/* A drop on only one side shifts the live columns out of sync. */
+			if (htattr->attisdropped != chunkattr->attisdropped)
+			{
+				return true;
+			}
+			continue;
+		}
+
+		if (strcmp(NameStr(htattr->attname), NameStr(chunkattr->attname)) != 0)
+		{
+			return true;
+		}
+	}
+
+	return false;
 }
